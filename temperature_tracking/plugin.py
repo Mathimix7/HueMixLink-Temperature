@@ -15,6 +15,7 @@ from services.battery import calculate_battery_percent
 
 from .storage import TemperatureStorage, default_device_config
 
+PKT_HELLO = 0x01
 TEMPERATURE_PACKET_TYPE = 0x55  # Plugin packet type for temperature readings
 PKT_TIME_REQUEST = 0x56
 PKT_TIME_RESPONSE = 0x57
@@ -353,6 +354,14 @@ class TemperatureTrackingPlugin:
             return
         
         was_known_sensor = self._find_sensor_by_id(source_mac)
+        if packet_type == PKT_HELLO and not payload.get('is_paired', True):
+            # A previously configured sensor sending an unpaired HELLO was factory-reset
+            # or reflashed; mark its saved config pending so it is pushed once re-paired.
+            if was_known_sensor and was_known_sensor.get('configured') and not was_known_sensor.get('config_pending'):
+                self._storage.update_sensor(source_mac, config_pending=1)
+                self._log(f'Queued saved config re-sync for factory-reset temperature sensor {source_mac}')
+            return
+
         if not was_known_sensor or was_known_sensor.get('state', 'unknown') != 'paired':
             # Never send legacy v1 PKT_PAIR_CONFIRM to a v2-authenticated sensor
             if payload.get('protocol_version', 1) == 1:

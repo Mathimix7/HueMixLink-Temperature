@@ -66,16 +66,18 @@ function buildSensorCheckboxes() {
 
     sensors.forEach((sensor, index) => {
         const id = sensor.id || sensor.mac_address;
+        const isArchived = !!sensor.archived;
         const label = sensor.name || sensor.mac_address || `Sensor ${index + 1}`;
         const color = getColor(index);
 
         const wrapper = document.createElement('label');
-        wrapper.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-gray-200 cursor-pointer hover:bg-gray-50 transition-colors text-sm sensor-checkbox';
+        wrapper.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border cursor-pointer hover:bg-gray-50 transition-colors text-sm sensor-checkbox ' +
+            (isArchived ? 'border-amber-200 bg-amber-50/50' : 'border-gray-200');
         wrapper.dataset.sensorId = id;
 
         const cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.checked = true;
+        cb.checked = !isArchived;
         cb.className = 'h-3.5 w-3.5 rounded border-gray-300 focus:ring-2 focus:ring-offset-0';
         cb.style.accentColor = color;
         cb.dataset.sensorId = id;
@@ -86,15 +88,25 @@ function buildSensorCheckboxes() {
         dot.style.backgroundColor = color;
 
         const text = document.createElement('span');
-        text.className = 'text-gray-700';
+        text.className = isArchived ? 'text-gray-600' : 'text-gray-700';
         text.textContent = label;
 
         wrapper.appendChild(cb);
         wrapper.appendChild(dot);
         wrapper.appendChild(text);
+
+        if (isArchived) {
+            const badge = document.createElement('span');
+            badge.className = 'text-[10px] uppercase font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800';
+            badge.textContent = 'Archived';
+            wrapper.appendChild(badge);
+        }
+
         container.appendChild(wrapper);
 
-        enabledSensors.add(id);
+        if (!isArchived) {
+            enabledSensors.add(id);
+        }
     });
 }
 

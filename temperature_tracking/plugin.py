@@ -60,6 +60,7 @@ class TemperatureTrackingPlugin:
         self.blueprint.add_url_rule('/api/sensor_states', 'api_sensor_states', self.api_sensor_states)
         self.blueprint.add_url_rule('/api/devices/<device_id>/rename', 'api_device_rename', self.api_device_rename, methods=['POST'])
         self.blueprint.add_url_rule('/api/devices/<device_id>/configure', 'api_device_configure', self.api_device_configure, methods=['POST'])
+        self.blueprint.add_url_rule('/api/devices/<device_id>/transfer', 'api_device_transfer', self.api_device_transfer, methods=['POST'])
         self.blueprint.add_url_rule('/api/devices/<device_id>', 'api_device_delete', self.api_device_delete, methods=['DELETE'])
         self._storage = TemperatureStorage()
         
@@ -225,7 +226,7 @@ class TemperatureTrackingPlugin:
                 return None, 'Secondary display sensor is required when the secondary display is enabled'
 
             secondary_sensor = self._find_sensor_by_id(secondary_sensor_id)
-            if secondary_sensor is None:
+            if secondary_sensor is None or secondary_sensor.get('archived'):
                 return None, 'Secondary display sensor was not found'
 
             if str(secondary_sensor.get('id') or '').lower() == str(sensor.get('id') or '').lower():
@@ -302,6 +303,7 @@ class TemperatureTrackingPlugin:
             version=version,
             platform=platform,
             state='paired',
+            archived=False,
             last_seen_gateway=normalized_gateway_mac,
             device_type=plugin_device_type,
         )
@@ -503,7 +505,11 @@ class TemperatureTrackingPlugin:
         })
 
     def sensors(self):
-        return jsonify(self._storage.list_sensors())
+        include_archived = str(request.args.get('include_archived', '')).strip().lower() in ('1', 'true', 'yes')
+        return jsonify(self._storage.list_sensors(
+            include_archived=include_archived,
+            include_reading_counts=include_archived,
+        ))
 
     def readings(self):
         limit = request.args.get('limit', 100)
@@ -539,7 +545,7 @@ class TemperatureTrackingPlugin:
 
     def graphs(self):
         """Render graphs page showing temperature/humidity charts."""
-        sensors = self._storage.list_sensors()
+        sensors = self._storage.list_sensors(include_archived=True)
         sensors_json = json.dumps(sensors)
         return render_template('temperature_graphs.html', sensors_json=sensors_json)
 
@@ -617,36 +623,108 @@ class TemperatureTrackingPlugin:
         self._push_config_to_device_async(sensor['mac_address'], updated['config'])
         return jsonify({'success': True, 'device': updated})
 
+    def _unpair_sensor_on_core(self, sensor_mac: str, sensor_name: str | None = None) -> None:
+        """Remove sensor from core pairing history and revoke Security v2 keys."""
+        if not sensor_mac:
+            return
+
+        pairing_manager = self._get_pairing_manager(self.context)
+        if pairing_manager:
+            try:
+                pairing_manager.remove_paired_device(sensor_mac)
+            except Exception as e:
+                self._log(f'Failed to remove {sensor_mac} from pairing history: {e}')
+
+        if self.context:
+            try:
+                network_server = self.context.require('network_server')
+                if hasattr(network_server, 'revoke_device'):
+                    network_server.revoke_device(sensor_mac, keep_pin=True, last_name=sensor_name)
+            except Exception as e:
+                self._log(f'Failed to revoke v2 keys for {sensor_mac}: {e}')
+
     def api_device_delete(self, device_id: str):
-        """Delete a device (called by core and UI)."""
+        """Delete or archive a device (called by core and UI)."""
         sensor = self._find_sensor_by_id(device_id)
         if sensor is None:
             return jsonify({'success': False, 'error': 'Device not found'}), 404
 
+        payload = request.get_json(silent=True) or {}
+        keep_data_raw = payload.get('keep_data') if isinstance(payload, dict) and 'keep_data' in payload else request.args.get('keep_data', False)
+        if isinstance(keep_data_raw, str):
+            keep_data = keep_data_raw.strip().lower() in ('1', 'true', 'yes')
+        else:
+            keep_data = bool(keep_data_raw)
+
         try:
             sensor_mac = str(sensor.get('mac_address') or '').upper()
+            if keep_data and not sensor.get('archived'):
+                archived = self._storage.archive_sensor(device_id)
+                self._unpair_sensor_on_core(sensor_mac, sensor.get('name'))
+                self._log(f'Archived temperature sensor {sensor_mac} (historical readings preserved)')
+                return jsonify({'success': True, 'archived': True, 'device': archived})
+
             self._storage.delete_sensor(device_id)
-
-            # Keep pairing history in sync when a plugin sensor is deleted.
-            pairing_manager = self._get_pairing_manager(self.context)
-            if pairing_manager and sensor_mac:
-                try:
-                    pairing_manager.remove_paired_device(sensor_mac)
-                except Exception as e:
-                    self._log(f'Failed to remove {sensor_mac} from pairing history: {e}')
-
-            # Revoke Security v2 keys (pruning K_ack from gateways while keeping any saved PIN)
-            if self.context and sensor_mac:
-                try:
-                    network_server = self.context.require('network_server')
-                    if hasattr(network_server, 'revoke_device'):
-                        network_server.revoke_device(sensor_mac, keep_pin=True, last_name=sensor.get('name'))
-                except Exception as e:
-                    self._log(f'Failed to revoke v2 keys for {sensor_mac}: {e}')
-
-            return jsonify({'success': True})
+            if not sensor.get('archived'):
+                self._unpair_sensor_on_core(sensor_mac, sensor.get('name'))
+            self._log(f'Permanently deleted temperature sensor {sensor_mac}')
+            return jsonify({'success': True, 'archived': False})
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
+
+    def api_device_transfer(self, device_id: str):
+        """Transfer historical readings (and optionally name/config) from one sensor to another."""
+        payload = request.get_json(silent=True) or {}
+        if not isinstance(payload, dict):
+            return jsonify({'success': False, 'error': 'Invalid payload'}), 400
+
+        target_id = str(payload.get('target_id') or '').strip()
+        if not target_id:
+            return jsonify({'success': False, 'error': 'Destination sensor is required'}), 400
+
+        copy_name = bool(payload.get('copy_name', True))
+        copy_config = bool(payload.get('copy_config', True))
+        delete_source = bool(payload.get('delete_source', True))
+
+        source = self._find_sensor_by_id(device_id)
+        if source is None:
+            return jsonify({'success': False, 'error': 'Source sensor not found'}), 404
+
+        try:
+            result = self._storage.transfer_sensor_data(
+                device_id,
+                target_id,
+                copy_name=copy_name,
+                copy_config=copy_config,
+                delete_source=delete_source,
+            )
+
+            # If transferring from an active sensor, unpair/revoke it on core as well
+            if delete_source and not result['source_was_archived']:
+                self._unpair_sensor_on_core(result['source_mac'], source.get('name'))
+
+            target_sensor = result['target_sensor']
+            if copy_config and target_sensor:
+                self._push_config_to_device_async(target_sensor['mac_address'], target_sensor.get('config') or {})
+
+            for dep in result['updated_dependents']:
+                self._push_config_to_device_async(dep['mac_address'], dep['config'])
+
+            self._log(
+                f"Transferred {result['transferred_readings']} readings from {result['source_mac']} "
+                f"to {target_sensor['mac_address']} (copy_name={copy_name}, copy_config={copy_config}, "
+                f"updated_dependents={len(result['updated_dependents'])})"
+            )
+            return jsonify({
+                'success': True,
+                'transferred_readings': result['transferred_readings'],
+                'updated_dependents': len(result['updated_dependents']),
+                'device': target_sensor,
+            })
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 400
+        except Exception as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 500
 
     def _get_pairing_manager(self, host=None):
         if host is not None:

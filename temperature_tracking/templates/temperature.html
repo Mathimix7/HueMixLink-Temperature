@@ -11,7 +11,7 @@
 
 {% block content %}
 <!-- Toast Notification -->
-<div id="toast-notification" class="hidden fixed top-4 right-4 z-50 max-w-md">
+<div id="toast-notification" class="hidden fixed top-4 right-4 z-50 max-w-md" style="z-index: 70;">
     <div id="toast-container" class="rounded-lg shadow-2xl border-l-4 border-green-500 p-4 flex items-start space-x-3 transform transition-all duration-300 ease-out bg-green-50 translate-x-full opacity-0">
         <div class="flex-shrink-0">
             <i id="toast-icon" class="fas fa-check-circle text-2xl text-green-600"></i>
@@ -37,6 +37,9 @@
                 <p class="text-gray-600">View and manage paired temperature sensors</p>
             </div>
             <div class="flex items-center space-x-3">
+                <button type="button" id="archived-sensors-btn" onclick="openArchivedModal()" class="px-4 py-2 bg-amber-600 text-white rounded-lg hover:bg-amber-700 transition-colors inline-flex items-center">
+                    <i class="fas fa-archive mr-2"></i>Archived
+                </button>
                 <a href="{{ url_for('temperature_tracking.graphs') }}" class="px-4 py-2 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition-colors inline-flex items-center">
                     <i class="fas fa-chart-line mr-2"></i>Graphs
                 </a>
@@ -227,7 +230,7 @@
 </div>
 
 <!-- Delete Confirmation Modal -->
-<div id="delete-modal" class="hidden fixed z-50 inset-0 overflow-y-auto">
+<div id="delete-modal" class="hidden fixed z-50 inset-0 overflow-y-auto" style="z-index: 60;">
     <div class="flex items-center justify-center min-h-screen pt-4 px-4 pb-20 text-center sm:block sm:p-0">
         <div class="fixed inset-0 bg-gray-500 bg-opacity-75 transition-opacity" onclick="closeDeleteModal()"></div>
         <span class="hidden sm:inline-block sm:align-middle sm:h-screen">&#8203;</span>
@@ -237,17 +240,97 @@
                     <div class="mx-auto flex-shrink-0 flex items-center justify-center h-12 w-12 rounded-full bg-red-100 sm:mx-0 sm:h-10 sm:w-10">
                         <i class="fas fa-exclamation-triangle text-red-600"></i>
                     </div>
-                    <div class="mt-3 text-center sm:mt-0 sm:ml-4 sm:text-left">
-                        <h3 class="text-lg leading-6 font-medium text-gray-900">Delete Sensor</h3>
-                        <div class="mt-2">
-                            <p class="text-sm text-gray-500">Are you sure you want to delete "<span id="delete-device-name" class="font-semibold text-gray-900"></span>"? This action cannot be undone.</p>
+                    <div class="mt-3 text-center sm:mt-0 sm:ml-4 sm:text-left w-full">
+                        <h3 id="delete-modal-title" class="text-lg leading-6 font-medium text-gray-900">Delete Sensor</h3>
+                        <div class="mt-2 space-y-3">
+                            <p id="delete-modal-message" class="text-sm text-gray-500">Are you sure you want to remove "<span id="delete-device-name" class="font-semibold text-gray-900"></span>"?</p>
+                            <div id="delete-keep-data-wrapper" class="rounded-lg border border-gray-200 bg-gray-50 p-3">
+                                <label class="flex items-start space-x-3 cursor-pointer">
+                                    <input type="checkbox" id="delete-keep-data" checked onchange="updateDeleteModalMessage()" class="mt-0.5 h-4 w-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500" />
+                                    <span class="text-sm text-gray-700">
+                                        <span class="font-medium text-gray-900 block">Keep historical temperature &amp; humidity data</span>
+                                        <span id="delete-keep-data-hint" class="text-xs text-gray-500">The sensor will be archived so you can still view its graphs or transfer its history to replacement hardware later.</span>
+                                    </span>
+                                </label>
+                            </div>
                         </div>
                     </div>
                 </div>
             </div>
             <div class="bg-gray-50 px-4 py-3 sm:px-6 sm:flex sm:flex-row-reverse">
-                <button type="button" onclick="confirmDelete()" class="w-full inline-flex justify-center rounded-md border border-transparent shadow-sm px-4 py-2 bg-red-600 text-base font-medium text-white hover:bg-red-700 focus:outline-none sm:ml-3 sm:w-auto sm:text-sm">Delete</button>
+                <button type="button" id="delete-confirm-btn" onclick="confirmDelete()" class="w-full inline-flex justify-center rounded-md border border-transparent shadow-sm px-4 py-2 bg-red-600 text-base font-medium text-white hover:bg-red-700 focus:outline-none sm:ml-3 sm:w-auto sm:text-sm">Archive Sensor</button>
                 <button type="button" onclick="closeDeleteModal()" class="mt-3 w-full inline-flex justify-center rounded-md border border-gray-300 shadow-sm px-4 py-2 bg-white text-base font-medium text-gray-700 hover:bg-gray-50 focus:outline-none sm:mt-0 sm:ml-3 sm:w-auto sm:text-sm">Cancel</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Archived Sensors Modal -->
+<div id="archived-modal" class="hidden fixed z-50 inset-0 overflow-y-auto">
+    <div class="flex items-center justify-center min-h-screen pt-4 px-4 pb-20 text-center sm:block sm:p-0">
+        <div class="fixed inset-0 bg-gray-500 bg-opacity-75 transition-opacity" onclick="closeArchivedModal()"></div>
+        <span class="hidden sm:inline-block sm:align-middle sm:h-screen">&#8203;</span>
+        <div class="inline-block align-bottom bg-white rounded-lg text-left overflow-hidden shadow-xl transform transition-all sm:my-8 sm:align-middle sm:max-w-3xl sm:w-full">
+            <div class="bg-white px-4 pt-5 pb-4 sm:p-6">
+                <div class="flex items-center justify-between mb-4">
+                    <div>
+                        <h3 class="text-lg leading-6 font-medium text-gray-900">
+                            <i class="fas fa-archive mr-2 text-amber-600"></i>Archived Sensors
+                        </h3>
+                        <p class="text-sm text-gray-500 mt-1">Historical data kept from removed sensors. Transfer data to replacement hardware or permanently delete it.</p>
+                    </div>
+                    <button type="button" onclick="closeArchivedModal()" class="text-gray-400 hover:text-gray-600">
+                        <i class="fas fa-times text-lg"></i>
+                    </button>
+                </div>
+                <div id="archived-sensors-list" class="space-y-3 max-h-96 overflow-y-auto">
+                    <!-- Populated by JS -->
+                </div>
+            </div>
+            <div class="bg-gray-50 px-4 py-3 sm:px-6 sm:flex sm:flex-row-reverse">
+                <button type="button" onclick="closeArchivedModal()" class="w-full inline-flex justify-center rounded-md border border-gray-300 shadow-sm px-4 py-2 bg-white text-base font-medium text-gray-700 hover:bg-gray-50 focus:outline-none sm:w-auto sm:text-sm">Close</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Transfer Sensor Data Modal -->
+<div id="transfer-modal" class="hidden fixed z-50 inset-0 overflow-y-auto" style="z-index: 60;">
+    <div class="flex items-center justify-center min-h-screen pt-4 px-4 pb-20 text-center sm:block sm:p-0">
+        <div class="fixed inset-0 bg-gray-500 bg-opacity-75 transition-opacity" onclick="closeTransferModal()"></div>
+        <span class="hidden sm:inline-block sm:align-middle sm:h-screen">&#8203;</span>
+        <div class="inline-block align-bottom bg-white rounded-lg text-left overflow-hidden shadow-xl transform transition-all sm:my-8 sm:align-middle sm:max-w-lg sm:w-full">
+            <div class="bg-white px-4 pt-5 pb-4 sm:p-6 space-y-4">
+                <div>
+                    <h3 class="text-lg leading-6 font-medium text-gray-900">
+                        <i class="fas fa-exchange-alt mr-2 text-blue-600"></i>Transfer Sensor Data
+                    </h3>
+                    <p class="text-sm text-gray-600 mt-1">
+                        Move all historical readings from <span id="transfer-source-name" class="font-semibold text-gray-900"></span>
+                        (<span id="transfer-source-readings" class="font-medium"></span>) to a replacement sensor.
+                    </p>
+                </div>
+                <div>
+                    <label for="transfer-target-select" class="block text-sm font-medium text-gray-700">Destination sensor</label>
+                    <select id="transfer-target-select" class="mt-1 block w-full border border-gray-300 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-blue-500 focus:border-blue-500"></select>
+                </div>
+                <div class="rounded-lg border border-gray-200 bg-gray-50 p-3 space-y-2.5">
+                    <label class="flex items-center space-x-3 cursor-pointer">
+                        <input type="checkbox" id="transfer-copy-name" checked class="h-4 w-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500" />
+                        <span class="text-sm text-gray-800">Copy sensor name to destination</span>
+                    </label>
+                    <label class="flex items-center space-x-3 cursor-pointer">
+                        <input type="checkbox" id="transfer-copy-config" checked class="h-4 w-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500" />
+                        <span class="text-sm text-gray-800">Copy saved configuration (report interval, display settings)</span>
+                    </label>
+                </div>
+                <p class="text-xs text-gray-500">
+                    All readings will be merged into the destination sensor, any OLED displays mirroring the old sensor will be updated automatically, and the archived entry will be removed.
+                </p>
+            </div>
+            <div class="bg-gray-50 px-4 py-3 sm:px-6 sm:flex sm:flex-row-reverse">
+                <button type="button" id="transfer-confirm-btn" onclick="confirmTransfer()" class="w-full inline-flex justify-center rounded-md border border-transparent shadow-sm px-4 py-2 bg-blue-600 text-base font-medium text-white hover:bg-blue-700 focus:outline-none sm:ml-3 sm:w-auto sm:text-sm">Transfer Data</button>
+                <button type="button" onclick="closeTransferModal()" class="mt-3 w-full inline-flex justify-center rounded-md border border-gray-300 shadow-sm px-4 py-2 bg-white text-base font-medium text-gray-700 hover:bg-gray-50 focus:outline-none sm:mt-0 sm:ml-3 sm:w-auto sm:text-sm">Cancel</button>
             </div>
         </div>
     </div>

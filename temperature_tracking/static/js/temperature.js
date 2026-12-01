@@ -1,4 +1,5 @@
 let sensors = [];
+let archivedSensors = [];
 let currentSensorId = null;
 let lastSensorStates = {};
 let batterySensorId = null;
@@ -178,11 +179,16 @@ function loadSensors() {
         tbody.appendChild(row);
     }
 
-    fetch('/plugins/temperature/sensors')
+    fetch('/plugins/temperature/sensors?include_archived=1')
         .then(resp => resp.json())
         .then(data => {
-            sensors = Array.isArray(data) ? data : [];
+            const allSensors = Array.isArray(data) ? data : [];
+            sensors = allSensors.filter(s => !s.archived);
+            archivedSensors = allSensors.filter(s => s.archived);
             renderSensors();
+            if (!document.getElementById('archived-modal')?.classList.contains('hidden')) {
+                renderArchivedSensors();
+            }
         })
         .catch(err => {
             console.error('Error loading sensors:', err);
@@ -456,26 +462,72 @@ document.addEventListener('change', function(event) {
     }
 });
 
-// Delete handlers
+// Delete / archive handlers
 let pendingDeleteId = null;
-function deleteSensor(sensorId, sensorName) {
+let pendingDeletePermanentOnly = false;
+
+function updateDeleteModalMessage() {
+    const keepCb = document.getElementById('delete-keep-data');
+    const hintEl = document.getElementById('delete-keep-data-hint');
+    const btnEl = document.getElementById('delete-confirm-btn');
+    if (pendingDeletePermanentOnly) {
+        if (btnEl) btnEl.textContent = 'Delete Permanently';
+        return;
+    }
+    const keepData = !!(keepCb && keepCb.checked);
+    if (hintEl) {
+        hintEl.textContent = keepData
+            ? 'The sensor will be archived so you can still view its graphs or transfer its history to replacement hardware later.'
+            : 'Warning: All historical temperature, humidity, and battery readings for this sensor will be permanently erased.';
+    }
+    if (btnEl) {
+        btnEl.textContent = keepData ? 'Archive Sensor' : 'Delete Permanently';
+    }
+}
+
+function deleteSensor(sensorId, sensorName, permanentOnly = false) {
     pendingDeleteId = sensorId;
+    pendingDeletePermanentOnly = !!permanentOnly;
     document.getElementById('delete-device-name').textContent = sensorName || '';
+    const titleEl = document.getElementById('delete-modal-title');
+    const keepWrapper = document.getElementById('delete-keep-data-wrapper');
+    const keepCb = document.getElementById('delete-keep-data');
+    if (titleEl) {
+        titleEl.textContent = permanentOnly ? 'Permanently Delete Archived Data' : 'Delete Sensor';
+    }
+    if (keepWrapper) {
+        keepWrapper.classList.toggle('hidden', !!permanentOnly);
+    }
+    if (keepCb) {
+        keepCb.checked = !permanentOnly;
+    }
+    updateDeleteModalMessage();
     document.getElementById('delete-modal').classList.remove('hidden');
 }
 
 function closeDeleteModal() {
     document.getElementById('delete-modal').classList.add('hidden');
     pendingDeleteId = null;
+    pendingDeletePermanentOnly = false;
 }
 
 function confirmDelete() {
     if (!pendingDeleteId) return;
-    fetch(`/plugins/temperature/api/devices/${pendingDeleteId}`, {method: 'DELETE'})
+    const keepCb = document.getElementById('delete-keep-data');
+    const keepData = !pendingDeletePermanentOnly && !!(keepCb && keepCb.checked);
+    fetch(`/plugins/temperature/api/devices/${pendingDeleteId}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keep_data: keepData })
+    })
         .then(r => r.json())
         .then(data => {
             if (data.success) {
-                showToast('Deleted', 'Sensor removed', 'success');
+                if (data.archived) {
+                    showToast('Archived', 'Sensor removed and historical data kept in Archived', 'success');
+                } else {
+                    showToast('Deleted', 'Sensor and historical data permanently deleted', 'success');
+                }
                 closeDeleteModal();
                 loadSensors();
             } else {
@@ -485,6 +537,156 @@ function confirmDelete() {
         .catch(err => {
             console.error('Delete error', err);
             showToast('Error', 'Delete failed', 'error');
+        });
+}
+
+// Archived sensors modal handlers
+function openArchivedModal() {
+    renderArchivedSensors();
+    document.getElementById('archived-modal').classList.remove('hidden');
+}
+
+function closeArchivedModal() {
+    document.getElementById('archived-modal').classList.add('hidden');
+}
+
+function renderArchivedSensors() {
+    const container = document.getElementById('archived-sensors-list');
+    if (!container) return;
+    container.innerHTML = '';
+
+    if (archivedSensors.length === 0) {
+        container.innerHTML = `
+            <div class="rounded-lg border border-dashed border-gray-300 p-8 text-center text-gray-500">
+                <i class="fas fa-archive text-3xl text-gray-300 mb-2"></i>
+                <p class="text-sm font-medium text-gray-700">No archived sensors</p>
+                <p class="text-xs text-gray-500 mt-1">When you delete a sensor with "Keep historical data" enabled, it will appear here so you can transfer its history to replacement hardware.</p>
+            </div>
+        `;
+        return;
+    }
+
+    archivedSensors.forEach(sensor => {
+        const card = document.createElement('div');
+        card.className = 'rounded-lg border border-gray-200 bg-gray-50 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3';
+
+        const info = document.createElement('div');
+        const readingCount = Number(sensor.reading_count || 0);
+        const archivedDate = sensor.archived_at ? formatDate(sensor.archived_at) : 'Unknown';
+        info.innerHTML = `
+            <div class="flex items-center gap-2">
+                <span class="font-semibold text-gray-900"></span>
+                <span class="px-2 py-0.5 text-xs rounded-full bg-amber-100 text-amber-800 font-medium">${readingCount.toLocaleString()} reading${readingCount === 1 ? '' : 's'}</span>
+            </div>
+            <div class="text-xs text-gray-500 mt-1">
+                <span class="font-mono">${sensor.mac_address || ''}</span> &middot; Archived ${archivedDate}
+            </div>
+        `;
+        info.querySelector('.font-semibold').textContent = sensor.name || sensor.mac_address || 'Archived Sensor';
+
+        const actions = document.createElement('div');
+        actions.className = 'flex items-center space-x-2';
+
+        const transferBtn = document.createElement('button');
+        transferBtn.type = 'button';
+        transferBtn.className = 'px-3 py-1.5 text-xs font-medium rounded-md bg-blue-600 text-white hover:bg-blue-700 transition-colors inline-flex items-center disabled:opacity-50 disabled:cursor-not-allowed';
+        transferBtn.innerHTML = '<i class="fas fa-exchange-alt mr-1.5"></i>Transfer Data';
+        if (sensors.length === 0) {
+            transferBtn.disabled = true;
+            transferBtn.title = 'Pair a replacement sensor first to transfer data';
+        }
+        transferBtn.addEventListener('click', () => openTransferModal(sensor));
+
+        const purgeBtn = document.createElement('button');
+        purgeBtn.type = 'button';
+        purgeBtn.className = 'px-3 py-1.5 text-xs font-medium rounded-md bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 transition-colors inline-flex items-center';
+        purgeBtn.innerHTML = '<i class="fas fa-trash mr-1.5"></i>Delete Permanently';
+        purgeBtn.addEventListener('click', () => deleteSensor(sensor.id, sensor.name, true));
+
+        actions.appendChild(transferBtn);
+        actions.appendChild(purgeBtn);
+
+        card.appendChild(info);
+        card.appendChild(actions);
+        container.appendChild(card);
+    });
+}
+
+// Transfer modal handlers
+let pendingTransferSourceId = null;
+
+function openTransferModal(sourceSensor) {
+    if (!sourceSensor) return;
+    if (sensors.length === 0) {
+        showToast('No Destination Sensor', 'Pair a replacement sensor first before transferring data.', 'warning');
+        return;
+    }
+
+    pendingTransferSourceId = sourceSensor.id;
+    document.getElementById('transfer-source-name').textContent = sourceSensor.name || sourceSensor.mac_address || '';
+    const count = Number(sourceSensor.reading_count || 0);
+    document.getElementById('transfer-source-readings').textContent = `${count.toLocaleString()} reading${count === 1 ? '' : 's'}`;
+
+    const select = document.getElementById('transfer-target-select');
+    select.innerHTML = '';
+    sensors.forEach(target => {
+        const opt = document.createElement('option');
+        opt.value = target.id;
+        opt.textContent = `${target.name} (${target.mac_address})`;
+        select.appendChild(opt);
+    });
+
+    document.getElementById('transfer-copy-name').checked = true;
+    document.getElementById('transfer-copy-config').checked = true;
+    document.getElementById('transfer-modal').classList.remove('hidden');
+}
+
+function closeTransferModal() {
+    document.getElementById('transfer-modal').classList.add('hidden');
+    pendingTransferSourceId = null;
+}
+
+function confirmTransfer() {
+    if (!pendingTransferSourceId) return;
+    const targetId = document.getElementById('transfer-target-select').value;
+    if (!targetId) {
+        showToast('Error', 'Please select a destination sensor', 'error');
+        return;
+    }
+
+    const copyName = document.getElementById('transfer-copy-name').checked;
+    const copyConfig = document.getElementById('transfer-copy-config').checked;
+    const btn = document.getElementById('transfer-confirm-btn');
+    if (btn) btn.disabled = true;
+
+    fetch(`/plugins/temperature/api/devices/${pendingTransferSourceId}/transfer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            target_id: targetId,
+            copy_name: copyName,
+            copy_config: copyConfig,
+            delete_source: true
+        })
+    })
+        .then(r => r.json())
+        .then(data => {
+            if (data.success) {
+                const moved = Number(data.transferred_readings || 0).toLocaleString();
+                showToast('Data Transferred', `Moved ${moved} readings to ${data.device?.name || 'destination sensor'}`, 'success');
+                closeTransferModal();
+                closeArchivedModal();
+                loadSensors();
+            } else {
+                showToast('Error', data.error || 'Transfer failed', 'error');
+            }
+        })
+        .catch(err => {
+            console.error('Transfer error', err);
+            showToast('Error', 'Transfer failed', 'error');
+        })
+        .finally(() => {
+            if (btn) btn.disabled = false;
         });
 }
 

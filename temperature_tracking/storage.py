@@ -55,6 +55,8 @@ def _default_sensor(sensor_mac: str) -> dict[str, Any]:
         'battery_last_updated': None,
         'flags': None,
         'sender_ip': None,
+        'archived': False,
+        'archived_at': None,
         'created_at': now,
         'updated_at': now,
     }
@@ -66,6 +68,7 @@ class TemperatureStorage:
     def __init__(self, db_path: Optional[str | Path] = None):
         if db_path is None:
             db_path = Path(__file__).resolve().parents[2] / 'data' / 'temperature_tracking.sqlite3'
+            print(f'Using default database path: {db_path}')
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -104,6 +107,8 @@ class TemperatureStorage:
                     battery_last_updated TEXT,
                     flags INTEGER,
                     sender_ip TEXT,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    archived_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -139,6 +144,18 @@ class TemperatureStorage:
                 conn.execute("SELECT device_type FROM sensors LIMIT 1")
             except sqlite3.OperationalError:
                 conn.execute("ALTER TABLE sensors ADD COLUMN device_type INTEGER NOT NULL DEFAULT 0")
+                conn.commit()
+
+            try:
+                conn.execute("SELECT archived FROM sensors LIMIT 1")
+            except sqlite3.OperationalError:
+                conn.execute("ALTER TABLE sensors ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+                conn.commit()
+
+            try:
+                conn.execute("SELECT archived_at FROM sensors LIMIT 1")
+            except sqlite3.OperationalError:
+                conn.execute("ALTER TABLE sensors ADD COLUMN archived_at TEXT")
                 conn.commit()
 
     @staticmethod
@@ -184,6 +201,8 @@ class TemperatureStorage:
             'battery_last_updated': row['battery_last_updated'],
             'flags': row['flags'],
             'sender_ip': row['sender_ip'],
+            'archived': bool(row['archived']) if 'archived' in row.keys() else False,
+            'archived_at': row['archived_at'] if 'archived_at' in row.keys() else None,
             'created_at': row['created_at'],
             'updated_at': row['updated_at'],
         }
@@ -194,12 +213,21 @@ class TemperatureStorage:
         merged.update({key: value for key, value in updates.items() if value is not None})
         return merged
 
-    def list_sensors(self) -> list[dict[str, Any]]:
+    def list_sensors(self, include_archived: bool = False, include_reading_counts: bool = False) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
+            where_clause = '' if include_archived else 'WHERE COALESCE(archived, 0) = 0'
             rows = conn.execute(
-                'SELECT * FROM sensors ORDER BY created_at ASC'
+                f'SELECT * FROM sensors {where_clause} ORDER BY created_at ASC'
             ).fetchall()
-            return [self._row_to_sensor(row) for row in rows]
+            sensors = [self._row_to_sensor(row) for row in rows]
+            if include_reading_counts and sensors:
+                count_rows = conn.execute(
+                    'SELECT sensor_mac, COUNT(*) AS cnt FROM readings GROUP BY sensor_mac'
+                ).fetchall()
+                counts = {str(r['sensor_mac']).upper(): int(r['cnt']) for r in count_rows}
+                for sensor in sensors:
+                    sensor['reading_count'] = counts.get(sensor['mac_address'].upper(), 0)
+            return sensors
 
     def get_sensor(self, sensor_id: str) -> dict[str, Any] | None:
         normalized_id = str(sensor_id or '').strip().lower()
@@ -230,9 +258,19 @@ class TemperatureStorage:
                 else:
                     sensor['config'] = self._merge_config(sensor.get('config', {}), config_updates)
 
+            archived_update = updates.pop('archived', None)
+            archived_at_update = updates.pop('archived_at', None)
+
             for key, value in updates.items():
                 if value is not None:
                     sensor[key] = value
+
+            if archived_update is not None:
+                sensor['archived'] = bool(archived_update)
+                if not sensor['archived']:
+                    sensor['archived_at'] = None
+            if archived_at_update is not None:
+                sensor['archived_at'] = archived_at_update
 
             sensor['mac_address'] = mac_address
             sensor['id'] = str(sensor.get('id') or mac_address.replace(':', '').lower())
@@ -240,6 +278,7 @@ class TemperatureStorage:
             sensor['state'] = str(sensor.get('state') or 'unknown')
             sensor['configured'] = bool(sensor.get('configured', False))
             sensor['config'] = sensor.get('config') if isinstance(sensor.get('config'), dict) else default_device_config()
+            sensor['archived'] = bool(sensor.get('archived', False))
             sensor['created_at'] = sensor.get('created_at') or now
             sensor['updated_at'] = now
 
@@ -249,12 +288,12 @@ class TemperatureStorage:
                     id, mac_address, name, state, configured, config_json, config_pending, device_type,
                     last_seen, last_seen_gateway, rssi, version, platform,
                     temperature_c, humidity_pct, battery_mv, battery_percent,
-                    battery_last_updated, flags, sender_ip, created_at, updated_at
+                    battery_last_updated, flags, sender_ip, archived, archived_at, created_at, updated_at
                 ) VALUES (
                     :id, :mac_address, :name, :state, :configured, :config_json, :config_pending, :device_type,
                     :last_seen, :last_seen_gateway, :rssi, :version, :platform,
                     :temperature_c, :humidity_pct, :battery_mv, :battery_percent,
-                    :battery_last_updated, :flags, :sender_ip, :created_at, :updated_at
+                    :battery_last_updated, :flags, :sender_ip, :archived, :archived_at, :created_at, :updated_at
                 )
                 ON CONFLICT(mac_address) DO UPDATE SET
                     id = excluded.id,
@@ -276,6 +315,8 @@ class TemperatureStorage:
                     battery_last_updated = excluded.battery_last_updated,
                     flags = excluded.flags,
                     sender_ip = excluded.sender_ip,
+                    archived = excluded.archived,
+                    archived_at = excluded.archived_at,
                     updated_at = excluded.updated_at
                 """,
                 {
@@ -283,6 +324,7 @@ class TemperatureStorage:
                     'configured': 1 if sensor.get('configured') else 0,
                     'config_pending': int(sensor.get('config_pending', 0)),
                     'config_json': json.dumps(sensor.get('config', {})),
+                    'archived': 1 if sensor.get('archived') else 0,
                 },
             )
             conn.commit()
@@ -295,6 +337,17 @@ class TemperatureStorage:
             return None
         return self.upsert_sensor(sensor['mac_address'], **updates)
 
+    def archive_sensor(self, sensor_id: str) -> dict[str, Any] | None:
+        sensor = self.get_sensor(sensor_id)
+        if sensor is None:
+            return None
+        return self.upsert_sensor(
+            sensor['mac_address'],
+            state='archived',
+            archived=True,
+            archived_at=_now_iso(),
+        )
+
     def delete_sensor(self, sensor_id: str) -> bool:
         sensor = self.get_sensor(sensor_id)
         if sensor is None:
@@ -305,6 +358,125 @@ class TemperatureStorage:
             conn.execute('DELETE FROM sensors WHERE mac_address = ?', (sensor['mac_address'],))
             conn.commit()
         return True
+
+    def transfer_sensor_data(
+        self,
+        source_id: str,
+        target_id: str,
+        *,
+        copy_name: bool = True,
+        copy_config: bool = True,
+        delete_source: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically move historical readings (and optionally name/config) from source to target sensor.
+
+        Also remaps any other active sensors whose secondary display pointed to source_id.
+        """
+        source = self.get_sensor(source_id)
+        if source is None:
+            raise ValueError('Source sensor not found')
+
+        target = self.get_sensor(target_id)
+        if target is None:
+            raise ValueError('Destination sensor not found')
+
+        if source['mac_address'].upper() == target['mac_address'].upper():
+            raise ValueError('Source and destination sensors must be different')
+
+        if target.get('archived'):
+            raise ValueError('Destination sensor must be an active sensor')
+
+        now = _now_iso()
+        updated_dependents: list[dict[str, Any]] = []
+
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                'UPDATE readings SET sensor_mac = ? WHERE sensor_mac = ?',
+                (target['mac_address'], source['mac_address']),
+            )
+            transferred_readings = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+
+            # Remap any other sensors mirroring `source` as their secondary display
+            all_rows = conn.execute('SELECT * FROM sensors WHERE mac_address != ?', (source['mac_address'],)).fetchall()
+            for row in all_rows:
+                other = self._row_to_sensor(row)
+                if other['mac_address'].upper() == target['mac_address'].upper():
+                    continue
+                cfg = other.get('config') if isinstance(other.get('config'), dict) else {}
+                sec = cfg.get('secondary') if isinstance(cfg.get('secondary'), dict) else {}
+                sec_id = str(sec.get('sensor_id') or '').strip().lower()
+                if sec.get('enabled') and sec_id in {
+                    source['id'].lower(),
+                    source['mac_address'].lower(),
+                    source['mac_address'].replace(':', '').lower(),
+                }:
+                    new_cfg = dict(cfg)
+                    new_sec = dict(sec)
+                    new_sec['sensor_id'] = target['id']
+                    new_cfg['secondary'] = new_sec
+                    conn.execute(
+                        'UPDATE sensors SET config_json = ?, config_pending = 1, updated_at = ? WHERE mac_address = ?',
+                        (json.dumps(new_cfg), now, other['mac_address']),
+                    )
+                    updated_dependents.append({
+                        'id': other['id'],
+                        'mac_address': other['mac_address'],
+                        'config': new_cfg,
+                    })
+
+            # Optionally copy name and/or config to target sensor
+            new_target_name = source['name'] if copy_name and source.get('name') else target['name']
+            new_target_config = target.get('config') if isinstance(target.get('config'), dict) else default_device_config()
+            new_target_configured = 1 if target.get('configured') else 0
+            new_target_config_pending = int(target.get('config_pending') or 0)
+
+            if copy_config and isinstance(source.get('config'), dict):
+                copied_cfg = json.loads(json.dumps(source['config']))
+                sec = copied_cfg.get('secondary')
+                if isinstance(sec, dict):
+                    sec_id = str(sec.get('sensor_id') or '').strip().lower()
+                    if sec_id in {
+                        target['id'].lower(),
+                        target['mac_address'].lower(),
+                        target['mac_address'].replace(':', '').lower(),
+                    }:
+                        # Avoid self-mirroring if source was mirroring target
+                        sec['enabled'] = False
+                        sec['sensor_id'] = None
+                        sec['short_name'] = ''
+                new_target_config = copied_cfg
+                new_target_configured = 1
+                new_target_config_pending = 1
+
+            conn.execute(
+                """
+                UPDATE sensors
+                SET name = ?, config_json = ?, configured = ?, config_pending = ?, updated_at = ?
+                WHERE mac_address = ?
+                """,
+                (
+                    new_target_name,
+                    json.dumps(new_target_config),
+                    new_target_configured,
+                    new_target_config_pending,
+                    now,
+                    target['mac_address'],
+                ),
+            )
+
+            if delete_source:
+                conn.execute('DELETE FROM sensors WHERE mac_address = ?', (source['mac_address'],))
+
+            conn.commit()
+
+        updated_target = self.get_sensor(target['mac_address'])
+        return {
+            'transferred_readings': transferred_readings,
+            'updated_dependents': updated_dependents,
+            'target_sensor': updated_target,
+            'source_mac': source['mac_address'],
+            'source_was_archived': bool(source.get('archived')),
+        }
 
     def add_reading(
         self,

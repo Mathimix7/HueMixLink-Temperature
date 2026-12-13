@@ -12,18 +12,18 @@
 <div class="max-w-7xl mx-auto">
     <!-- Header -->
     <div class="mb-6">
-        <div class="flex items-center justify-between">
-            <div>
-                <h1 class="text-4xl pb-1 font-bold bg-gradient-to-r from-emerald-600 to-emerald-400 bg-clip-text text-transparent mb-1">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4">
+            <div class="min-w-0">
+                <h1 class="text-2xl sm:text-4xl pb-1 font-bold bg-gradient-to-r from-emerald-600 to-emerald-400 bg-clip-text text-transparent mb-0.5 sm:mb-1">
                     Temperature Graphs
                 </h1>
-                <p class="text-gray-600">Visualize temperature and humidity over time</p>
+                <p class="text-sm sm:text-base text-gray-600">Visualize temperature and humidity over time</p>
             </div>
-            <div class="flex items-center space-x-3">
-                <a href="{{ url_for('temperature_tracking.index') }}" class="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors inline-flex items-center">
+            <div class="flex flex-wrap items-center gap-2 sm:gap-3">
+                <a href="{{ url_for('temperature_tracking.index') }}" class="px-3.5 py-2 sm:px-4 text-sm sm:text-base bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors inline-flex items-center">
                     <i class="fas fa-table mr-2"></i>Table View
                 </a>
-                <a href="/" class="px-4 py-2 bg-zinc-500 text-white rounded-lg hover:bg-zinc-600 transition-colors inline-flex items-center">
+                <a href="/" class="px-3.5 py-2 sm:px-4 text-sm sm:text-base bg-zinc-500 text-white rounded-lg hover:bg-zinc-600 transition-colors inline-flex items-center">
                     <i class="fas fa-arrow-left mr-2"></i>Home
                 </a>
             </div>
@@ -42,7 +42,7 @@
             </div>
 
             <!-- Time Range -->
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
                 <span class="text-sm font-medium text-gray-700 inline-flex items-center"><i class="fas fa-clock mr-1"></i>Range:</span>
                 <div class="flex rounded-lg border border-gray-300 overflow-hidden" id="time-range-buttons">
                     <button data-range="6h" class="px-3 py-1.5 text-sm font-medium text-gray-600 hover:bg-gray-100 transition-colors">6h</button>
@@ -58,7 +58,7 @@
     <!-- Charts -->
     <div class="space-y-6">
         <!-- Temperature Chart -->
-        <div class="bg-white rounded-2xl shadow-lg p-6">
+        <div class="bg-white rounded-2xl shadow-lg p-4 sm:p-6">
             <div class="flex items-center justify-between mb-4">
                 <h2 class="text-lg font-semibold text-gray-800">
                     <i class="fas fa-temperature-high mr-2 text-red-500"></i>Temperature
@@ -71,7 +71,7 @@
         </div>
 
         <!-- Humidity Chart -->
-        <div class="bg-white rounded-2xl shadow-lg p-6">
+        <div class="bg-white rounded-2xl shadow-lg p-4 sm:p-6">
             <div class="flex items-center justify-between mb-4">
                 <h2 class="text-lg font-semibold text-gray-800">
                     <i class="fas fa-tint mr-2 text-blue-500"></i>Humidity

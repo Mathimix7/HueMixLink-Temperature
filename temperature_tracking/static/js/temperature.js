@@ -230,18 +230,22 @@ function renderSensors() {
 
         const macCell = document.createElement('td');
         macCell.className = 'px-6 py-4 whitespace-nowrap';
+        macCell.dataset.label = 'MAC Address';
         macCell.innerHTML = `<span class="text-sm text-gray-500 font-mono">${sensor.mac_address || ''}</span>`;
 
         const tempCell = document.createElement('td');
         tempCell.className = 'px-6 py-4 whitespace-nowrap';
+        tempCell.dataset.label = 'Temperature';
         tempCell.innerHTML = `<span class="text-sm text-gray-900">${sensor.temperature_c !== undefined && sensor.temperature_c !== null ? sensor.temperature_c.toFixed(1) + '°C' : '—'}</span>`;
 
         const humidCell = document.createElement('td');
         humidCell.className = 'px-6 py-4 whitespace-nowrap';
+        humidCell.dataset.label = 'Humidity';
         humidCell.innerHTML = `<span class="text-sm text-gray-700">${sensor.humidity_pct !== undefined && sensor.humidity_pct !== null ? sensor.humidity_pct.toFixed(1) + '%' : '—'}</span>`;
 
         const batteryCell = document.createElement('td');
         batteryCell.className = 'px-6 py-4 whitespace-nowrap cursor-pointer';
+        batteryCell.dataset.label = 'Battery';
         batteryCell.innerHTML = getBatteryDisplay(sensor);
         batteryCell.addEventListener('click', (function(id) {
             return function() { openBatteryGraph(id); };
@@ -249,6 +253,7 @@ function renderSensors() {
 
         const actionsCell = document.createElement('td');
         actionsCell.className = 'px-6 py-4 whitespace-nowrap text-sm font-medium space-x-2';
+        actionsCell.dataset.label = 'Actions';
 
         const renameBtn = document.createElement('button');
         renameBtn.className = 'text-blue-600 hover:text-blue-900 inline-flex items-center';

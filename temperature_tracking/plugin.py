@@ -11,7 +11,13 @@ from typing import Any
 from flask import Blueprint, jsonify, render_template, request
 import logging
 
-from services.battery import calculate_battery_percent
+try:
+    from services.battery import calculate_battery_percent, update_battery_reading
+except ImportError:
+    from services.battery import calculate_battery_percent
+
+    def update_battery_reading(voltage_mv, battery_type='li_ion', filter_state=None, **_kwargs):
+        return calculate_battery_percent(voltage_mv, battery_type), None, False
 
 from .storage import TemperatureStorage, default_device_config
 from constants import PKT_HELLO
@@ -434,7 +440,15 @@ class TemperatureTrackingPlugin:
         temp_c_x10, humidity_x10, battery_mv, flags = struct.unpack('<hHHB', payload[:7])
         is_cr123a = bool(flags & 0x80)
         battery_type = 'cr123a' if is_cr123a else 'li_ion'
-        battery_percent = calculate_battery_percent(battery_mv, battery_type)
+        existing_sensor = self._storage.get_sensor(sensor_mac)
+        prev_filter_state = existing_sensor.get('battery_filter_state') if existing_sensor else None
+        battery_percent, battery_filter_state, battery_swapped = update_battery_reading(
+            battery_mv,
+            battery_type,
+            prev_filter_state,
+        )
+        if battery_swapped:
+            self._log(f'Detected CR123A battery swap on {sensor_mac} ({battery_mv} mV)')
         timestamp = datetime.now(timezone.utc).isoformat()
         reading = {
             'sensor_mac': sensor_mac,
@@ -459,6 +473,7 @@ class TemperatureTrackingPlugin:
             humidity_pct=reading.get('humidity_pct'),
             battery_mv=battery_mv,
             battery_percent=battery_percent,
+            battery_filter_state=battery_filter_state,
             battery_last_updated=timestamp,
             flags=flags,
             device_type=device_type,

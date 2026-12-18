@@ -52,6 +52,7 @@ def _default_sensor(sensor_mac: str) -> dict[str, Any]:
         'humidity_pct': None,
         'battery_mv': None,
         'battery_percent': None,
+        'battery_filter_state': None,
         'battery_last_updated': None,
         'flags': None,
         'sender_ip': None,
@@ -104,6 +105,7 @@ class TemperatureStorage:
                     humidity_pct REAL,
                     battery_mv INTEGER,
                     battery_percent INTEGER,
+                    battery_filter_state TEXT,
                     battery_last_updated TEXT,
                     flags INTEGER,
                     sender_ip TEXT,
@@ -158,6 +160,12 @@ class TemperatureStorage:
                 conn.execute("ALTER TABLE sensors ADD COLUMN archived_at TEXT")
                 conn.commit()
 
+            try:
+                conn.execute("SELECT battery_filter_state FROM sensors LIMIT 1")
+            except sqlite3.OperationalError:
+                conn.execute("ALTER TABLE sensors ADD COLUMN battery_filter_state TEXT")
+                conn.commit()
+
     @staticmethod
     def _normalize_mac(sensor_mac: str) -> str:
         return str(sensor_mac or '').upper().strip()
@@ -180,6 +188,15 @@ class TemperatureStorage:
         except json.JSONDecodeError:
             config = {}
 
+        battery_filter_state = None
+        if 'battery_filter_state' in row.keys() and row['battery_filter_state']:
+            try:
+                parsed_filter = json.loads(row['battery_filter_state'])
+                if isinstance(parsed_filter, dict):
+                    battery_filter_state = parsed_filter
+            except json.JSONDecodeError:
+                battery_filter_state = None
+
         return {
             'id': row['id'],
             'name': row['name'],
@@ -198,6 +215,7 @@ class TemperatureStorage:
             'humidity_pct': row['humidity_pct'],
             'battery_mv': row['battery_mv'],
             'battery_percent': row['battery_percent'],
+            'battery_filter_state': battery_filter_state,
             'battery_last_updated': row['battery_last_updated'],
             'flags': row['flags'],
             'sender_ip': row['sender_ip'],
@@ -260,10 +278,15 @@ class TemperatureStorage:
 
             archived_update = updates.pop('archived', None)
             archived_at_update = updates.pop('archived_at', None)
+            has_battery_filter_update = 'battery_filter_state' in updates
+            battery_filter_update = updates.pop('battery_filter_state', None)
 
             for key, value in updates.items():
                 if value is not None:
                     sensor[key] = value
+
+            if has_battery_filter_update:
+                sensor['battery_filter_state'] = battery_filter_update if isinstance(battery_filter_update, dict) else None
 
             if archived_update is not None:
                 sensor['archived'] = bool(archived_update)
@@ -287,12 +310,12 @@ class TemperatureStorage:
                 INSERT INTO sensors (
                     id, mac_address, name, state, configured, config_json, config_pending, device_type,
                     last_seen, last_seen_gateway, rssi, version, platform,
-                    temperature_c, humidity_pct, battery_mv, battery_percent,
+                    temperature_c, humidity_pct, battery_mv, battery_percent, battery_filter_state,
                     battery_last_updated, flags, sender_ip, archived, archived_at, created_at, updated_at
                 ) VALUES (
                     :id, :mac_address, :name, :state, :configured, :config_json, :config_pending, :device_type,
                     :last_seen, :last_seen_gateway, :rssi, :version, :platform,
-                    :temperature_c, :humidity_pct, :battery_mv, :battery_percent,
+                    :temperature_c, :humidity_pct, :battery_mv, :battery_percent, :battery_filter_state,
                     :battery_last_updated, :flags, :sender_ip, :archived, :archived_at, :created_at, :updated_at
                 )
                 ON CONFLICT(mac_address) DO UPDATE SET
@@ -312,6 +335,7 @@ class TemperatureStorage:
                     humidity_pct = excluded.humidity_pct,
                     battery_mv = excluded.battery_mv,
                     battery_percent = excluded.battery_percent,
+                    battery_filter_state = excluded.battery_filter_state,
                     battery_last_updated = excluded.battery_last_updated,
                     flags = excluded.flags,
                     sender_ip = excluded.sender_ip,
@@ -324,6 +348,11 @@ class TemperatureStorage:
                     'configured': 1 if sensor.get('configured') else 0,
                     'config_pending': int(sensor.get('config_pending', 0)),
                     'config_json': json.dumps(sensor.get('config', {})),
+                    'battery_filter_state': (
+                        json.dumps(sensor['battery_filter_state'])
+                        if isinstance(sensor.get('battery_filter_state'), dict)
+                        else None
+                    ),
                     'archived': 1 if sensor.get('archived') else 0,
                 },
             )

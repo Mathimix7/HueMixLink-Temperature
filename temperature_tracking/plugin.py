@@ -4,6 +4,8 @@ from __future__ import annotations
 import binascii
 import json
 import struct
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -72,6 +74,9 @@ class TemperatureTrackingPlugin:
         
         # Read from context (initialized in register/start)
         self.plugin_uuid: str | None = None
+        self._secondary_lock = threading.Lock()
+        self._secondary_retry_needed: set[str] = set()
+        self._last_startup_forward_ts: dict[str, float] = {}
 
     def register(self, app, context=None):
         self.context = context or self.context
@@ -303,19 +308,33 @@ class TemperatureTrackingPlugin:
             return
 
         normalized_gateway_mac = gateway_radio_mac.upper() if isinstance(gateway_radio_mac, str) and gateway_radio_mac else None
-        self._upsert_sensor(
-            device_mac,
-            rssi=rssi,
-            version=version,
-            platform=platform,
-            state='paired',
-            archived=False,
-            last_seen_gateway=normalized_gateway_mac,
-            device_type=plugin_device_type,
-        )
+        existing_sensor = self._find_sensor_by_id(device_mac)
+        upsert_kwargs: dict[str, Any] = {
+            'rssi': rssi,
+            'version': version,
+            'platform': platform,
+            'state': 'paired',
+            'archived': False,
+            'last_seen_gateway': normalized_gateway_mac,
+            'device_type': plugin_device_type,
+        }
+        if (
+            existing_sensor
+            and existing_sensor.get('configured')
+            and version
+            and existing_sensor.get('version') != version
+            and not existing_sensor.get('config_pending')
+        ):
+            upsert_kwargs['config_pending'] = 1
+            self._log(
+                f'Firmware version changed on {device_mac} '
+                f'({existing_sensor.get("version")} -> {version}); queuing config re-sync'
+            )
+
+        self._upsert_sensor(device_mac, **upsert_kwargs)
         self._log(f'Temperature sensor registered/updated: {device_mac}')
-        self._check_and_send_pending_config(device_mac)
-        if plugin_device_type != 1:
+        has_pending_config = self._check_and_send_pending_config(device_mac)
+        if plugin_device_type != 1 and not has_pending_config:
             self._forward_secondary_reading_on_startup(device_mac, host)
 
         if host and hasattr(host, 'publish'):
@@ -409,12 +428,15 @@ class TemperatureTrackingPlugin:
                 packet = self.encode_time_response(network_server, sensor_mac, server_time, tz_offset_seconds, msg_id)
                 network_server.send_raw_packet_to_device(sensor_mac, packet, wait_for_delivery=True, msg_id=msg_id, gateway_preference=gateway_radio_mac)
             self._log(f'Sent time response to {sensor_mac}: {server_time}')
-            
+
+            if isinstance(gateway_radio_mac, str) and gateway_radio_mac:
+                self._storage.update_sensor(sensor_mac, last_seen_gateway=gateway_radio_mac.upper())
+
             # Check pending config for all sensors; skip screen mirroring for battery
             sensor = self._find_sensor_by_id(sensor_mac)
             is_battery = sensor and sensor.get('device_type') == 1
-            self._check_and_send_pending_config(sensor_mac)
-            if not is_battery:
+            has_pending_config = self._check_and_send_pending_config(sensor_mac)
+            if not is_battery and not has_pending_config:
                 self._forward_secondary_reading_on_startup(sensor_mac, host)
         except Exception as exc:
             self._log(f'Failed to respond to time request from {sensor_mac}: {exc}')
@@ -495,7 +517,12 @@ class TemperatureTrackingPlugin:
             host.publish('temperature_reading', reading)
 
         self._forward_secondary_reading_if_needed(sensor_mac, reading, host)
-        self._check_and_send_pending_config(sensor_mac)
+        has_pending_config = self._check_and_send_pending_config(sensor_mac)
+        if device_type != 1 and not has_pending_config:
+            with self._secondary_lock:
+                needs_retry = sensor_mac.upper() in self._secondary_retry_needed
+            if needs_retry:
+                self._forward_secondary_reading_on_startup(sensor_mac, host, force=True)
 
     def get_ota_devices(self) -> list[dict]:
         sensors = self._storage.list_sensors()
@@ -634,9 +661,40 @@ class TemperatureTrackingPlugin:
         if error:
             return jsonify({'success': False, 'error': error}), 400
 
+        old_interval = self._sensor_report_interval(sensor)
         updated = self._storage.update_sensor(device_id, config=cfg, configured=True, config_pending=1)
         self._push_config_to_device_async(sensor['mac_address'], updated['config'])
+
+        new_interval = self._sensor_report_interval(updated)
+        if new_interval != old_interval:
+            self._resync_dependent_displays(updated)
+
         return jsonify({'success': True, 'device': updated})
+
+    def _resync_dependent_displays(self, mirrored_sensor: dict[str, Any]) -> None:
+        """Push updated config to any OLED displays mirroring `mirrored_sensor`."""
+        mirrored_ids = {
+            str(mirrored_sensor.get('id') or '').strip().lower(),
+            str(mirrored_sensor.get('mac_address') or '').strip().lower(),
+            str(mirrored_sensor.get('mac_address') or '').replace(':', '').strip().lower(),
+        }
+        mirrored_ids.discard('')
+        if not mirrored_ids:
+            return
+
+        for other in self._storage.list_sensors():
+            if str(other.get('mac_address') or '').upper() == str(mirrored_sensor.get('mac_address') or '').upper():
+                continue
+            other_cfg = other.get('config') or {}
+            sec_cfg = other_cfg.get('secondary') or {}
+            sec_id = str(sec_cfg.get('sensor_id') or '').strip().lower()
+            if sec_cfg.get('enabled') and sec_id in mirrored_ids:
+                self._storage.update_sensor(other['mac_address'], config_pending=1)
+                self._push_config_to_device_async(other['mac_address'], other_cfg)
+                self._log(
+                    f"Queued config re-sync for display {other['mac_address']} "
+                    f"after mirrored sensor {mirrored_sensor['mac_address']} interval change"
+                )
 
     def _unpair_sensor_on_core(self, sensor_mac: str, sensor_name: str | None = None) -> None:
         """Remove sensor from core pairing history and revoke Security v2 keys."""
@@ -882,8 +940,10 @@ class TemperatureTrackingPlugin:
                 success = network_server.send_raw_packet_to_device(sensor_mac, packet, wait_for_delivery=True, msg_id=msg_id, gateway_preference=last_gateway)
             if success:
                 self._storage.update_sensor(sensor_mac, config_pending=0)
-                self._forward_secondary_reading_on_startup(sensor_mac, host)
                 self._log(f"Successfully synced config to temperature device {sensor_mac}")
+                # Give the display a brief moment to persist config before pushing secondary reading
+                time.sleep(0.15)
+                self._forward_secondary_reading_on_startup(sensor_mac, host, force=True)
                 return True
             else:
                 self._log(f"Failed to sync config to temperature device {sensor_mac} (device might be offline/asleep)")
@@ -892,13 +952,26 @@ class TemperatureTrackingPlugin:
             self._log(f"Exception during config sync to {sensor_mac}: {exc}")
             return False
 
-    def _check_and_send_pending_config(self, sensor_mac: str):
+    def _check_and_send_pending_config(self, sensor_mac: str) -> bool:
         """If there is a pending configuration for this sensor, send it in a separate thread."""
         sensor = self._find_sensor_by_id(sensor_mac)
         if sensor and sensor.get('config_pending'):
             self._push_config_to_device_async(sensor_mac, sensor['config'])
+            return True
+        return False
 
-    def _forward_secondary_reading_on_startup(self, sensor_mac: str, host):
+    def _forward_secondary_reading_on_startup(self, sensor_mac: str, host, *, force: bool = False):
+        if not host or not sensor_mac:
+            return
+
+        mac_key = sensor_mac.upper()
+        now_mono = time.monotonic()
+        with self._secondary_lock:
+            last_ts = self._last_startup_forward_ts.get(mac_key, 0.0)
+            if not force and (now_mono - last_ts) < 3.0:
+                return
+            self._last_startup_forward_ts[mac_key] = now_mono
+
         sensor = self._find_sensor_by_id(sensor_mac)
         if not sensor:
             return
@@ -916,8 +989,9 @@ class TemperatureTrackingPlugin:
         if not secondary_sensor:
             return
 
-        last_seen_gateway = sensor.get('last_seen_gateway')
-        if not last_seen_gateway:
+        try:
+            network_server = host.require('network_server')
+        except Exception:
             return
 
         stale_after_seconds = self._secondary_stale_timeout_seconds(secondary_sensor)
@@ -931,7 +1005,7 @@ class TemperatureTrackingPlugin:
                     timestamp = datetime.fromisoformat(timestamp_str)
                     age_seconds = (datetime.now(timezone.utc) - timestamp).total_seconds()
                     if age_seconds < stale_after_seconds:
-                        self._forward_secondary_reading_if_needed(secondary_sensor['mac_address'], last_reading, host)
+                        self._send_secondary_reading_to_device(network_server, sensor['mac_address'], last_reading)
                 except Exception:
                     pass
 
@@ -952,7 +1026,8 @@ class TemperatureTrackingPlugin:
             if sec_config.get('enabled') and sec_config.get('sensor_id') == secondary_id:
                 self._send_secondary_reading_to_device(network_server, sensor['mac_address'], reading)
 
-    def _send_secondary_reading_to_device(self, network_server, target_mac: str, reading: dict):
+    def _send_secondary_reading_to_device(self, network_server, target_mac: str, reading: dict) -> bool:
+        target_key = target_mac.upper()
         try:
             pkt_type = PKT_TEMP_SECONDARY
             src_mac = b'\x00' * 6
@@ -967,33 +1042,60 @@ class TemperatureTrackingPlugin:
             else:
                 humidity_x10 = int(round(humidity_pct * 10))
 
-            battery_percentage = reading.get('battery_percent', 0)
-            if not battery_percentage or battery_percentage < 0:
+            battery_percentage = reading.get('battery_percent')
+            if battery_percentage is None or battery_percentage < 0:
                 battery_percentage = 255
+            else:
+                battery_percentage = min(int(battery_percentage), 100)
 
             payload_data = struct.pack("<hHB", temp_x10, humidity_x10, battery_percentage)
-            msg_id = network_server.get_message_id()
 
             sensor = self._find_sensor_by_id(target_mac)
             last_gateway = sensor.get('last_seen_gateway') if sensor else None
 
-            if hasattr(network_server, 'send_packet_to_device'):
-                network_server.send_packet_to_device(
-                    target_mac,
-                    PKT_TEMP_SECONDARY,
-                    payload_data,
-                    wait_for_delivery=True,
-                    msg_id=msg_id,
-                    gateway_preference=last_gateway,
-                )
-            else:
-                payload = payload_data + b'\x00' * (185 - len(payload_data))
-                signature = network_server.encoder._calculate_hash(payload)
-                packet = struct.pack("<BI", pkt_type, signature) + src_mac + tgt_mac + struct.pack("<B", msg_id) + payload
-                network_server.send_raw_packet_to_device(target_mac, packet, wait_for_delivery=True, msg_id=msg_id, gateway_preference=last_gateway)
-            self._log(f"Forwarded secondary reading from {reading['sensor_mac']} to {target_mac}")
+            delivered = False
+            for attempt in range(2):
+                msg_id = network_server.get_message_id()
+                if hasattr(network_server, 'send_packet_to_device'):
+                    delivered = bool(network_server.send_packet_to_device(
+                        target_mac,
+                        PKT_TEMP_SECONDARY,
+                        payload_data,
+                        wait_for_delivery=True,
+                        msg_id=msg_id,
+                        gateway_preference=last_gateway,
+                    ))
+                else:
+                    payload = payload_data + b'\x00' * (185 - len(payload_data))
+                    signature = network_server.encoder._calculate_hash(payload)
+                    packet = struct.pack("<BI", pkt_type, signature) + src_mac + tgt_mac + struct.pack("<B", msg_id) + payload
+                    delivered = bool(network_server.send_raw_packet_to_device(
+                        target_mac,
+                        packet,
+                        wait_for_delivery=True,
+                        msg_id=msg_id,
+                        gateway_preference=last_gateway,
+                    ))
+                if delivered:
+                    break
+                if attempt == 0:
+                    time.sleep(0.35)
+
+            if delivered:
+                with self._secondary_lock:
+                    self._secondary_retry_needed.discard(target_key)
+                self._log(f"Forwarded secondary reading from {reading['sensor_mac']} to {target_mac}")
+                return True
+
+            with self._secondary_lock:
+                self._secondary_retry_needed.add(target_key)
+            self._log(f"Failed to deliver secondary reading from {reading['sensor_mac']} to {target_mac}; queued catch-up")
+            return False
         except Exception as exc:
+            with self._secondary_lock:
+                self._secondary_retry_needed.add(target_key)
             self._log(f"Failed to forward secondary reading to {target_mac}: {exc}")
+            return False
 
     def _log(self, message: str) -> None:
         logger = getattr(self.context, 'logger', None) if self.context is not None else None

@@ -96,6 +96,7 @@ volatile float sec_temp_c = NAN;
 volatile float sec_humidity_pct = NAN;
 volatile int sec_battery_percentage = 0;
 volatile bool sec_data_new_pending = false;
+volatile bool config_save_pending = false;
 
 // State tracking managed exclusively by Core 1 (main loop)
 unsigned long sec_data_last_seen = 0;
@@ -1021,7 +1022,11 @@ static bool sendHello(bool broadcastIfUnpaired) {
 }
 
 static bool readSensor() {
-  if (!sensorReady) return false;
+  if (!sensorReady) {
+    sensorReady = sht31.begin(SHT31_ADDR);
+    if (!sensorReady) return false;
+    Serial.println("[TEMP-OLED] SHT31D recovered on retry");
+  }
 
   float t = sht31.readTemperature();
   float h = sht31.readHumidity();
@@ -1192,18 +1197,26 @@ static void applyTempConfigPayload(const uint8_t *raw, size_t rawLen) {
     config_sec_report_interval = 0;
   }
 
-  prefs.putUChar("day_h", day_h);
-  prefs.putUChar("day_m", day_m);
-  prefs.putUChar("day_bright", day_bright);
-  prefs.putUChar("night_h", night_h);
-  prefs.putUChar("night_m", night_m);
-  prefs.putUChar("night_bright", night_bright);
-  prefs.putString("prim_name", prim_name);
-  prefs.putUChar("sec_enabled", sec_enabled);
-  prefs.putString("sec_name", sec_name);
-  prefs.putBytes("sec_mac", sec_mac, 6);
+  // Defer NVS flash writes to Core 1 loop() so the ESP-NOW WiFi callback (Core 0)
+  // doesn't stall and drop packets arriving right after PKT_TEMP_CONFIG.
+  config_save_pending = true;
+}
+
+static void saveConfigToNvs() {
+  prefs.putUChar("day_h", config_day_h);
+  prefs.putUChar("day_m", config_day_m);
+  prefs.putUChar("day_bright", config_day_bright);
+  prefs.putUChar("night_h", config_night_h);
+  prefs.putUChar("night_m", config_night_m);
+  prefs.putUChar("night_bright", config_night_bright);
+  prefs.putString("prim_name", config_prim_name);
+  prefs.putUChar("sec_enabled", config_sec_enabled);
+  prefs.putString("sec_name", config_sec_name);
+  prefs.putBytes("sec_mac", config_sec_mac, 6);
   prefs.putUInt("rpt_int", config_report_interval);
   prefs.putUInt("sec_rpt_int", config_sec_report_interval);
+  Serial.printf("[TEMP-OLED] Saved config to NVS (rpt_int=%u, sec_rpt_int=%u)\n",
+                config_report_interval, config_sec_report_interval);
 }
 
 static void applySecondaryReadingPayload(const uint8_t *raw, size_t rawLen) {
@@ -1549,9 +1562,15 @@ void loop() {
 
   // Process any pending secondary sensor updates from ESP-NOW (Core 0) safely on Core 1
   if (sec_data_new_pending) {
+    sec_data_new_pending = false;
     sec_data_last_seen = now;
     sec_data_valid = true;
-    sec_data_new_pending = false;
+  }
+
+  // Persist any pending config received on Core 0 safely from Core 1
+  if (config_save_pending) {
+    config_save_pending = false;
+    saveConfigToNvs();
   }
 
   // ================================================================

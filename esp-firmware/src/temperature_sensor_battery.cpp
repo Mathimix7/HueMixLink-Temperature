@@ -57,6 +57,42 @@ RTC_DATA_ATTR char rtc_tzStr[32] = "GMT0";
 RTC_DATA_ATTR bool rtc_waitingForDoubleTap = false;
 RTC_DATA_ATTR uint32_t rtc_lastSyncEpoch = 0;
 RTC_DATA_ATTR uint32_t rtc_reportIntervalSeconds = 600;
+RTC_DATA_ATTR float rtc_driftScale = 1.0f;
+RTC_DATA_ATTR bool rtc_driftCalibrated = false;
+
+#define RTC_DRIFT_SCALE_MIN 0.92f
+#define RTC_DRIFT_SCALE_MAX 1.08f
+#define RTC_DRIFT_EWMA_ALPHA 0.30f
+#define RTC_DRIFT_MIN_ELAPSED_SEC 300
+#define RTC_DRIFT_MAX_ELAPSED_SEC 86400
+
+static float getSanitizedDriftScale() {
+  if (isnan(rtc_driftScale) || rtc_driftScale < RTC_DRIFT_SCALE_MIN || rtc_driftScale > RTC_DRIFT_SCALE_MAX) {
+    rtc_driftScale = 1.0f;
+  }
+  return rtc_driftScale;
+}
+
+static time_t getEstimatedEpoch() {
+  time_t rawNow = time(NULL);
+  if (!rtc_timeSynced || rtc_lastSyncEpoch == 0 || rawNow < (time_t)rtc_lastSyncEpoch) {
+    return rawNow;
+  }
+  float driftScale = getSanitizedDriftScale();
+  double dtRtc = (double)(rawNow - (time_t)rtc_lastSyncEpoch);
+  return (time_t)rtc_lastSyncEpoch + (time_t)llround(dtRtc / (double)driftScale);
+}
+
+static uint32_t getGraceSeconds(uint32_t interval) {
+  uint32_t grace = interval * 5 / 100;
+  if (grace < 60) {
+    grace = 60;
+  }
+  if (grace > interval / 4) {
+    grace = interval / 4;
+  }
+  return grace;
+}
 
 static inline bool isResetPressed() {
   return digitalRead(PIN_RESET) == HIGH || digitalRead(PIN_RESET_ALT) == HIGH;
@@ -365,9 +401,9 @@ static bool sendDualToGateways(uint8_t pktType, const uint8_t *pt, size_t ptLen,
 static void getBatteryVoltage() {
   analogSetPinAttenuation(PIN_BATTERY, ADC_2_5db);
   uint32_t raw = 0;
-  for(int i = 0; i < 10; i++) {
+  for (int i = 0; i < 10; i++) {
     raw += analogRead(PIN_BATTERY);
-    delay(5);
+    delay(1);
   }
   raw /= 10;
 
@@ -659,6 +695,32 @@ static void applyTimeResponsePayload(const uint8_t *raw, size_t rawLen) {
   if (epochSeconds == 0) {
     Serial.println("[TEMP-BATTERY] Received invalid epoch in time response");
     return;
+  }
+
+  // Update RTC oscillator drift scale before overwriting system time
+  if (rtc_timeSynced && rtc_lastSyncEpoch != 0 && epochSeconds > rtc_lastSyncEpoch) {
+    struct timeval tvNow;
+    gettimeofday(&tvNow, NULL);
+    double rtcElapsed = ((double)tvNow.tv_sec + (double)tvNow.tv_usec * 1e-6) - (double)rtc_lastSyncEpoch;
+    double actualElapsed = (double)(epochSeconds - rtc_lastSyncEpoch);
+    if (actualElapsed >= RTC_DRIFT_MIN_ELAPSED_SEC && actualElapsed <= RTC_DRIFT_MAX_ELAPSED_SEC && rtcElapsed > 0.0) {
+      float measuredScale = (float)(rtcElapsed / actualElapsed);
+      if (measuredScale >= RTC_DRIFT_SCALE_MIN && measuredScale <= RTC_DRIFT_SCALE_MAX) {
+        if (!rtc_driftCalibrated) {
+          rtc_driftScale = measuredScale;
+          rtc_driftCalibrated = true;
+        } else {
+          float cur = getSanitizedDriftScale();
+          rtc_driftScale = RTC_DRIFT_EWMA_ALPHA * measuredScale + (1.0f - RTC_DRIFT_EWMA_ALPHA) * cur;
+        }
+        if (rtc_driftScale < RTC_DRIFT_SCALE_MIN) rtc_driftScale = RTC_DRIFT_SCALE_MIN;
+        if (rtc_driftScale > RTC_DRIFT_SCALE_MAX) rtc_driftScale = RTC_DRIFT_SCALE_MAX;
+        Serial.printf("[TEMP-BATTERY] RTC drift updated: rtc=%.1fs actual=%.0fs measured=%.5f scale=%.5f\n",
+                      rtcElapsed, actualElapsed, measuredScale, rtc_driftScale);
+      } else {
+        Serial.printf("[TEMP-BATTERY] RTC drift measurement %.5f out of range, ignoring\n", measuredScale);
+      }
+    }
   }
 
   int32_t tzHoursWest = -tzOffsetSeconds / 3600;
@@ -956,18 +1018,29 @@ static void waitForConfigWindow() {
 // SLEEP FUNCTIONS
 // ============================================================
 
+static void powerOffSensor() {
+  digitalWrite(PIN_SENSOR_POWER, HIGH);
+  pinMode(PIN_SENSOR_POWER, INPUT);
+}
+
 static void goToSleep(uint32_t sleepSeconds) {
-  Serial.printf("[TEMP-BATTERY] Entering deep sleep for %u seconds...\n", sleepSeconds);
+  float driftScale = getSanitizedDriftScale();
+  uint64_t sleepUs = (uint64_t)llround((double)sleepSeconds * (double)driftScale * 1000000.0);
+  if (sleepUs < 1000000ULL) {
+    sleepUs = 1000000ULL;
+  }
+
+  Serial.printf("[TEMP-BATTERY] Entering deep sleep for %u seconds (timer=%.2fs, driftScale=%.5f)...\n",
+                sleepSeconds, (double)sleepUs / 1000000.0, driftScale);
   Serial.flush();
   sec_counter_prepare_sleep(&secCounter);
 
-  digitalWrite(PIN_SENSOR_POWER, HIGH);
-  pinMode(PIN_SENSOR_POWER, INPUT);
+  powerOffSensor();
   pinMode(PIN_LED, INPUT);
   WiFi.mode(WIFI_OFF);
   btStop();
 
-  esp_sleep_enable_timer_wakeup((uint64_t)sleepSeconds * 1000000ULL);
+  esp_sleep_enable_timer_wakeup(sleepUs);
   esp_sleep_enable_ext1_wakeup((1ULL << PIN_RESET) | (1ULL << PIN_RESET_ALT), ESP_EXT1_WAKEUP_ANY_HIGH);
   esp_deep_sleep_start();
 }
@@ -977,8 +1050,7 @@ static void goToSleepReset() {
   Serial.flush();
   sec_counter_prepare_sleep(&secCounter);
 
-  digitalWrite(PIN_SENSOR_POWER, HIGH);
-  pinMode(PIN_SENSOR_POWER, INPUT);
+  powerOffSensor();
   pinMode(PIN_LED, INPUT);
   WiFi.mode(WIFI_OFF);
   btStop();
@@ -992,8 +1064,7 @@ static void goToDoubleTapWaitSleep() {
   Serial.flush();
   sec_counter_prepare_sleep(&secCounter);
 
-  digitalWrite(PIN_SENSOR_POWER, HIGH);
-  pinMode(PIN_SENSOR_POWER, INPUT);
+  powerOffSensor();
   pinMode(PIN_LED, INPUT);
   WiFi.mode(WIFI_OFF);
   btStop();
@@ -1045,11 +1116,19 @@ uint32_t calculateSleepSeconds() {
 
   uint32_t sleepSeconds = interval;
   if (rtc_timeSynced) {
-    time_t now = time(NULL);
+    time_t now = getEstimatedEpoch();
     uint32_t secondsSinceBoundary = now % interval;
     sleepSeconds = interval - secondsSinceBoundary;
 
-    Serial.printf("[TEMP-BATTERY] Time synced. Unix=%lu, sleeping %u seconds to next %u-sec boundary\n", now, sleepSeconds, interval);
+    uint32_t graceSecs = getGraceSeconds(interval);
+    if (sleepSeconds <= graceSecs) {
+      sleepSeconds += interval;
+      Serial.printf("[TEMP-BATTERY] Time synced (near boundary). Unix=%lu, sleeping %u seconds to realign on next %u-sec boundary\n",
+                    (unsigned long)now, sleepSeconds, interval);
+    } else {
+      Serial.printf("[TEMP-BATTERY] Time synced. Unix=%lu, sleeping %u seconds to next %u-sec boundary\n",
+                    (unsigned long)now, sleepSeconds, interval);
+    }
   } else {
     Serial.printf("[TEMP-BATTERY] Time not synced. Sleeping for %u seconds\n", interval);
   }
@@ -1069,6 +1148,9 @@ static void factoryReset() {
   HOME_ID = 0;
   gateways.count = 0;
   rtc_timeSynced = false;
+  rtc_lastSyncEpoch = 0;
+  rtc_driftScale = 1.0f;
+  rtc_driftCalibrated = false;
   rtc_waitingForDoubleTap = false;
   Serial.println("[TEMP-BATTERY] Reset complete, restarting...");
   ESP.restart();
@@ -1089,7 +1171,7 @@ void setup() {
   pinMode(PIN_BAT_TYPE, INPUT_PULLDOWN);
   pinMode(PIN_SENSOR_POWER, OUTPUT);
   digitalWrite(PIN_SENSOR_POWER, LOW);
-  delay(500);
+  delay(20);  // SHT31-D datasheet t_PU max is 1.5 ms
 
   // Initialize ADC for battery
   analogRead(PIN_BATTERY); // Dummy read
@@ -1135,6 +1217,11 @@ void setup() {
     goToSleep(600);  // Sleep and retry in 10 minutes
   }
 
+  // Read current temp and humidity, then power off sensor before WiFi/radio & config window
+  readSensor();
+  Wire.end();
+  powerOffSensor();
+
   // Initialize WiFi and ESP-NOW
   WiFi.mode(WIFI_STA);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
@@ -1149,9 +1236,6 @@ void setup() {
 
   esp_now_register_recv_cb(OnDataRecv);
   memset(&peerInfo, 0, sizeof(peerInfo));
-
-  // Read current temp and humidity
-  readSensor();
 
   // Determine wakeup reason
   esp_sleep_wakeup_cause_t wakeupReason = esp_sleep_get_wakeup_cause();
@@ -1260,9 +1344,9 @@ void setup() {
 
     bool needSync = !rtc_timeSynced;
     if (!needSync && rtc_lastSyncEpoch != 0) {
-      time_t now = time(NULL);
+      time_t now = getEstimatedEpoch();
       uint32_t syncInterval = (rtc_reportIntervalSeconds > 3600) ? rtc_reportIntervalSeconds : 3600;
-      if ((uint32_t)(now - rtc_lastSyncEpoch) >= syncInterval) {
+      if (now >= (time_t)rtc_lastSyncEpoch && (uint32_t)(now - rtc_lastSyncEpoch) >= syncInterval) {
         Serial.printf("[TEMP-BATTERY] Time sync needed (%u seconds since last sync).\n", (uint32_t)(now - rtc_lastSyncEpoch));
         needSync = true;
       }
@@ -1282,24 +1366,9 @@ void setup() {
       tzset();
     }
 
-    if (rtc_timeSynced) {
-      uint32_t interval = rtc_reportIntervalSeconds;
-      if (interval < 60) interval = 600;
-      time_t now = time(NULL);
-      uint32_t secsSinceBoundary = now % interval;
-      uint32_t secsToBoundary = interval - secsSinceBoundary;
-      uint32_t graceSecs = interval * 5 / 100;
-      if (graceSecs < 60) {
-        graceSecs = 60;
-      }
-      if (secsToBoundary < graceSecs) {
-        Serial.printf("[TEMP-BATTERY] Woke %us before boundary (<5%%), deferring report\n", secsToBoundary);
-      } else {
-        sendTemperatureReading();
-      }
-    } else {
-      sendTemperatureReading();
-    }
+    // Always report on wake; if near a boundary, calculateSleepSeconds() adds
+    // one full interval to realign cleanly without a wasted double-wake.
+    sendTemperatureReading();
   }
 
   // ======================================================================

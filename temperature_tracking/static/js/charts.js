@@ -13,7 +13,20 @@ const TIME_RANGES = {
     'all': { ms: null, bucket: 'day', label: 'All time' },
 };
 
-const sensors = Array.isArray(window.__SENSORS) ? window.__SENSORS : [];
+function compareSensorsForCharts(a, b) {
+    const archivedA = a && a.archived ? 1 : 0;
+    const archivedB = b && b.archived ? 1 : 0;
+    if (archivedA !== archivedB) return archivedA - archivedB;
+    const nameA = (a && (a.name || a.mac_address || a.id) || '').trim();
+    const nameB = (b && (b.name || b.mac_address || b.id) || '').trim();
+    const cmp = nameA.localeCompare(nameB, undefined, { sensitivity: 'base' });
+    if (cmp !== 0) return cmp;
+    const idA = (a && (a.id || a.mac_address) || '').toLowerCase();
+    const idB = (b && (b.id || b.mac_address) || '').toLowerCase();
+    return idA.localeCompare(idB);
+}
+
+const sensors = (Array.isArray(window.__SENSORS) ? [...window.__SENSORS] : []).sort(compareSensorsForCharts);
 let tempChart = null;
 let humidityChart = null;
 let activeRange = '24h';
@@ -238,6 +251,11 @@ async function updateCharts() {
             });
         }
     });
+
+    const compareDatasetsByLabel = (a, b) =>
+        (a.label || '').localeCompare(b.label || '', undefined, { sensitivity: 'base' });
+    tempDatasets.sort(compareDatasetsByLabel);
+    humidityDatasets.sort(compareDatasetsByLabel);
 
     updateChart('temp-chart', tempDatasets, 'Temperature (°C)', {
         suggestedMin: null,

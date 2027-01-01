@@ -68,7 +68,11 @@ class TemperatureStorage:
 
     def __init__(self, db_path: Optional[str | Path] = None):
         if db_path is None:
-            db_path = Path(__file__).resolve().parents[2] / 'data' / 'temperature_tracking.sqlite3'
+            try:
+                from services.data_manager import data_manager
+                db_path = data_manager.data_dir / 'temperature_tracking.sqlite3'
+            except ImportError:
+                db_path = Path(__file__).parents[2] / 'data' / 'temperature_tracking.sqlite3'
             print(f'Using default database path: {db_path}')
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -231,13 +235,21 @@ class TemperatureStorage:
         merged.update({key: value for key, value in updates.items() if value is not None})
         return merged
 
+    @staticmethod
+    def _sensor_sort_key(sensor: dict[str, Any]) -> tuple[str, str]:
+        display_name = str(sensor.get('name') or sensor.get('mac_address') or sensor.get('id') or '').strip()
+        sensor_id = str(sensor.get('id') or sensor.get('mac_address') or '').strip()
+        return (display_name.casefold(), sensor_id.casefold())
+
     def list_sensors(self, include_archived: bool = False, include_reading_counts: bool = False) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             where_clause = '' if include_archived else 'WHERE COALESCE(archived, 0) = 0'
             rows = conn.execute(
-                f'SELECT * FROM sensors {where_clause} ORDER BY created_at ASC'
+                f"SELECT * FROM sensors {where_clause} "
+                "ORDER BY LOWER(COALESCE(NULLIF(TRIM(name), ''), mac_address, id)) ASC, LOWER(id) ASC"
             ).fetchall()
             sensors = [self._row_to_sensor(row) for row in rows]
+            sensors.sort(key=self._sensor_sort_key)
             if include_reading_counts and sensors:
                 count_rows = conn.execute(
                     'SELECT sensor_mac, COUNT(*) AS cnt FROM readings GROUP BY sensor_mac'

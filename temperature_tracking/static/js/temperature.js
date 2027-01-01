@@ -6,6 +6,16 @@ let batterySensorId = null;
 let batteryChartInstance = null;
 let batteryActiveRange = '7d';
 
+function compareSensorsByName(a, b) {
+    const nameA = (a && (a.name || a.mac_address || a.id) || '').trim();
+    const nameB = (b && (b.name || b.mac_address || b.id) || '').trim();
+    const cmp = nameA.localeCompare(nameB, undefined, { sensitivity: 'base' });
+    if (cmp !== 0) return cmp;
+    const idA = (a && (a.id || a.mac_address) || '').toLowerCase();
+    const idB = (b && (b.id || b.mac_address) || '').toLowerCase();
+    return idA.localeCompare(idB);
+}
+
 function formatDate(value) {
     if (!value) return 'Never';
     const date = new Date(value);
@@ -72,9 +82,16 @@ function pollSensorStates() {
                                 const updated = (Array.isArray(sensorData) ? sensorData : []).find(s => s.id === id);
                                 if (updated) {
                                     const idx = sensors.findIndex(s => s.id === id);
+                                    const previousName = idx !== -1 ? sensors[idx].name : null;
                                     if (idx !== -1) sensors[idx] = updated;
                                     else sensors.push(updated);
-                                    updateDeviceRow(updated);
+                                    if (idx === -1 || previousName !== updated.name) {
+                                        sensors.sort(compareSensorsByName);
+                                        renderSensors();
+                                        flashSensorRow(id);
+                                    } else {
+                                        updateDeviceRow(updated);
+                                    }
                                 }
                             })
                             .catch(() => loadSensors());
@@ -183,8 +200,8 @@ function loadSensors() {
         .then(resp => resp.json())
         .then(data => {
             const allSensors = Array.isArray(data) ? data : [];
-            sensors = allSensors.filter(s => !s.archived);
-            archivedSensors = allSensors.filter(s => s.archived);
+            sensors = allSensors.filter(s => !s.archived).sort(compareSensorsByName);
+            archivedSensors = allSensors.filter(s => s.archived).sort(compareSensorsByName);
             renderSensors();
             if (!document.getElementById('archived-modal')?.classList.contains('hidden')) {
                 renderArchivedSensors();
@@ -215,6 +232,7 @@ function renderSensors() {
         return;
     }
 
+    sensors.sort(compareSensorsByName);
     sensors.forEach(sensor => {
         const row = document.createElement('tr');
         row.className = 'hover:bg-gray-50';
@@ -379,7 +397,7 @@ function populateSecondarySensorOptions(currentSensorId, selectedSensorId) {
     placeholder.textContent = 'Choose a sensor';
     select.appendChild(placeholder);
 
-    sensors.forEach(sensor => {
+    [...sensors].sort(compareSensorsByName).forEach(sensor => {
         if (!sensor || sensor.id === currentSensorId) return;
         const label = sensor.name ? `${sensor.name} (${sensor.mac_address || sensor.id || ''})` : (sensor.mac_address || sensor.id || 'Unknown sensor');
         const option = document.createElement('option');
@@ -571,6 +589,7 @@ function renderArchivedSensors() {
         return;
     }
 
+    archivedSensors.sort(compareSensorsByName);
     archivedSensors.forEach(sensor => {
         const card = document.createElement('div');
         card.className = 'rounded-lg border border-gray-200 bg-gray-50 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3';
@@ -634,7 +653,7 @@ function openTransferModal(sourceSensor) {
 
     const select = document.getElementById('transfer-target-select');
     select.innerHTML = '';
-    sensors.forEach(target => {
+    [...sensors].sort(compareSensorsByName).forEach(target => {
         const opt = document.createElement('option');
         opt.value = target.id;
         opt.textContent = `${target.name} (${target.mac_address})`;

@@ -127,7 +127,7 @@ volatile bool pairingConfirmed = false;
 
 // --- OTA STATE MACHINE ---
 enum OtaState { OTA_IDLE, OTA_WAITING_NOTIFY, OTA_RECEIVING, OTA_VALIDATING, OTA_COMPLETE };
-OtaState otaState = OTA_IDLE;
+volatile OtaState otaState = OTA_IDLE;
 const esp_partition_t *update_partition = nullptr;
 esp_ota_handle_t update_handle = 0;
 mbedtls_sha256_context sha256_ctx;
@@ -135,9 +135,9 @@ uint32_t expected_firmware_size = 0;
 uint32_t received_bytes = 0;
 uint16_t expected_chunk_index = 0;
 uint8_t expected_sha256[32];
-unsigned long last_ota_activity = 0;
-unsigned long ota_wake_time = 0;
-bool ota_mode = false;
+volatile unsigned long last_ota_activity = 0;
+volatile unsigned long ota_wake_time = 0;
+volatile bool ota_mode = false;
 
 // ============================================================
 // LED FUNCTIONS
@@ -1405,8 +1405,13 @@ void setup() {
     return;  // Let loop() handle OTA
   }
 
-  // Keep radio on briefly so server can deliver any pending config
+  // Keep radio on briefly so server can deliver any pending config or wake-triggered OTA
   waitForConfigWindow();
+
+  if (ota_mode) {
+    Serial.println("[TEMP-BATTERY] OTA mode triggered during config window, staying awake...");
+    return;  // Let loop() handle OTA
+  }
 
   uint32_t sleepSeconds = calculateSleepSeconds();
   goToSleep(sleepSeconds);
@@ -1429,6 +1434,7 @@ void loop() {
   } else if (otaState == OTA_RECEIVING) {
     if (millis() - last_ota_activity > 30000) {
       Serial.println("[OTA] No chunk received for 30s, aborting");
+      abortOta("Chunk timeout");
       uint32_t sleepSeconds = calculateSleepSeconds();
       goToSleep(sleepSeconds);
     }

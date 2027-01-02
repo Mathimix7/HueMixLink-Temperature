@@ -534,6 +534,8 @@ class TemperatureTrackingPlugin:
                 'last_gateway_mac': s.get('last_seen_gateway'),
                 'name': s.get('name', 'Plugin Device'),
                 'device_type': s.get('device_type', 0),
+                'is_battery': s.get('device_type', 0) == 1,
+                'battery_percent': s.get('battery_percent'),
             }
             for s in sensors if s.get('mac_address')
         ]
